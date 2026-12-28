@@ -149,7 +149,10 @@ begin
   perform _bump(p_game);
 end $$;
 
--- Takes a life from the active team. No lives left ends the game.
+-- Takes a life from the active team. No lives left ends the game, with one
+-- exception: turns alternate, so odd turns belong to the starting team. If it
+-- goes out while the other team is on its last life, that team gets a final
+-- turn. Wrong = draw, right = win.
 create or replace function public._lose_life(p_game uuid, p_event jsonb) returns void
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare g games;
@@ -157,7 +160,8 @@ begin
   update games set lives1 = lives1 - (current_team = 1)::int,
                    lives2 = lives2 - (current_team = 2)::int
   where id = p_game returning * into g;
-  if least(g.lives1, g.lives2) > 0 then
+  if least(g.lives1, g.lives2) > 0
+     or (g.turn_no % 2 = 1 and greatest(g.lives1, g.lives2) = 1) then
     perform _next_turn(p_game, p_event);
   else
     update games set status = 'finished', turn_ends_at = null, last_event = p_event where id = p_game;
@@ -292,7 +296,12 @@ begin
   perform _require_admin();
   g := _lock_game(p_code);
   if g.status <> 'active' then raise exception 'Game is not running'; end if;
-  perform _next_turn(g.id, jsonb_build_object('type', 'skip', 'team', g.current_team));
+  if least(g.lives1, g.lives2) = 0 then -- Skipping the final turn ends the game.
+    update games set status = 'finished', turn_ends_at = null, last_event = null where id = g.id;
+    perform _bump(g.id);
+  else
+    perform _next_turn(g.id, jsonb_build_object('type', 'skip', 'team', g.current_team));
+  end if;
 end $$;
 
 create or replace function public.end_game(p_code text) returns void
@@ -395,7 +404,8 @@ begin
     perform _lose_life(g.id, ev);
   else
     update game_items set placed = true, placed_by = g.current_team where id = it.id;
-    if not exists (select 1 from game_items where game_id = g.id and not placed) then
+    if least(g.lives1, g.lives2) = 0
+       or not exists (select 1 from game_items where game_id = g.id and not placed) then
       update games set status = 'finished', turn_ends_at = null, last_event = ev where id = g.id;
       perform _bump(g.id);
     else

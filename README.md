@@ -2,7 +2,8 @@
 
 Two teams take turns placing entries on a line, from lowest to highest. The middle entry is placed at the start.
 A wrong placement costs a life and the entry goes back to the pool. Running out of time also costs a life.
-Either way, the other team is next. A team with no lives left loses. If the pool is emptied, the team with more lives wins.
+Either way, the other team is next. A team with no lives left loses.
+If the starting team goes out while the other team is on its last life, the other team gets one final turn: right wins, wrong is a draw. If the pool is emptied, the team with more lives wins.
 
 ## 1. Set up Supabase (free)
 

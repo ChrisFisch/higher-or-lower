@@ -472,6 +472,9 @@ function showGame(code, isHost) {
       if (game.lives1 === game.lives2) return "It's a draw!";
       return `Team ${game.lives1 > game.lives2 ? 1 : 2} wins!`;
     }
+    if (Math.min(game.lives1, game.lives2) === 0 && !selected) {
+      return `Last chance for Team ${game.current_team}: right wins, wrong is a draw`;
+    }
     if (!isHost && game.me.team === game.current_team) {
       return selected ? "Now choose a gap on the line" : "Your turn: pick one below";
     }

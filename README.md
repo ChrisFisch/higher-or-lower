@@ -1,7 +1,8 @@
 # Higher or Lower
 
 Two teams take turns placing entries on a line, from lowest to highest. The middle entry is placed at the start.
-A correct placement scores a point. A wrong one goes back to the pool. Either way, the other team is next.
+A wrong placement costs a life and the entry goes back to the pool. Running out of time also costs a life.
+Either way, the other team is next. A team with no lives left loses. If the pool is emptied, the team with more lives wins.
 
 ## 1. Set up Supabase (free)
 
@@ -27,15 +28,17 @@ A correct placement scores a point. A wrong one goes back to the pool. Either wa
 ## 3. Play
 
 1. Open the site, click **Admin**, and log in.
-2. Click **New quiz**. **Add several images** creates one entry per image, named after the file. Add the values and save.
-3. Click **Play**, choose the timer and starting team, then send players the link or the 5-character code.
+2. Click **New quiz**. **Add several images** creates one entry per image, named after the file. You can also paste image URLs instead. Add the values and save.
+3. Click **Play**, choose the lives, timer and starting team, then send players the link or the 5-character code.
 4. Click **Start game** once everyone has picked a team.
 
 ## Good to know
 
+- Pasted image URLs only work while the other site keeps the image online and allows linking. Uploaded images are safer.
+- After changing `supabase/setup.sql`, run the whole file again in the SQL Editor. Your quizzes are kept.
 - With an even number of entries, the lower of the two middle ones is placed first.
 - Entries with the same value are correct on either side of each other.
-- Values of unplaced entries never reach players' browsers, so they can't be looked up there.
+- Only the first entry shows its value during the game. The rest are revealed at the end. Hidden values never reach players' browsers, so they can't be looked up there.
 - Editing or deleting a quiz doesn't affect games already created from it.
 - Games are deleted once they are more than 7 days old, the next time you create one.
 - Supabase pauses free projects after about a week without use. If the site stops working, resume the project in the Supabase dashboard.

@@ -36,8 +36,9 @@ create table if not exists public.games (
   unit text not null default '',
   status text not null default 'lobby' check (status in ('lobby','active','finished')),
   current_team int not null default 1 check (current_team in (1,2)),
-  score1 int not null default 0,
-  score2 int not null default 0,
+  lives int not null default 3,
+  lives1 int not null default 3,
+  lives2 int not null default 3,
   turn_no int not null default 0,
   turn_seconds int not null default 0,
   turn_ends_at timestamptz,
@@ -45,6 +46,15 @@ create table if not exists public.games (
   version int not null default 1,
   created_at timestamptz not null default now()
 );
+
+-- Upgrade from the first version, which counted points instead of lives.
+alter table public.games
+  add column if not exists lives int not null default 3,
+  add column if not exists lives1 int not null default 3,
+  add column if not exists lives2 int not null default 3,
+  drop column if exists score1,
+  drop column if exists score2;
+drop function if exists public.create_game(uuid, int, int);
 
 create table if not exists public.game_items (
   id uuid primary key default gen_random_uuid(),
@@ -139,6 +149,22 @@ begin
   perform _bump(p_game);
 end $$;
 
+-- Takes a life from the active team. No lives left ends the game.
+create or replace function public._lose_life(p_game uuid, p_event jsonb) returns void
+language plpgsql security definer set search_path = public, pg_temp as $$
+declare g games;
+begin
+  update games set lives1 = lives1 - (current_team = 1)::int,
+                   lives2 = lives2 - (current_team = 2)::int
+  where id = p_game returning * into g;
+  if least(g.lives1, g.lives2) > 0 then
+    perform _next_turn(p_game, p_event);
+  else
+    update games set status = 'finished', turn_ends_at = null, last_event = p_event where id = p_game;
+    perform _bump(p_game);
+  end if;
+end $$;
+
 -- ---------- Admin: quizzes ----------
 create or replace function public.list_quizzes() returns jsonb
 language plpgsql stable security definer set search_path = public, pg_temp as $$
@@ -180,6 +206,10 @@ begin
              where coalesce(trim(e->>'name'), '') = '' or e->>'value' is null) then
     raise exception 'Every entry needs a name and a value';
   end if;
+  if exists (select 1 from jsonb_array_elements(p_quiz->'items') e
+             where coalesce(e->>'image_url', '') <> '' and e->>'image_url' !~* '^https?://') then
+    raise exception 'Image URLs must start with https://';
+  end if;
 
   if v_id is null then
     insert into quizzes(title, question, unit)
@@ -207,10 +237,11 @@ end $$;
 
 -- ---------- Admin: games ----------
 -- p_first: 1 or 2 = that team starts, 0 = random.
-create or replace function public.create_game(p_quiz uuid, p_seconds int, p_first int) returns text
+create or replace function public.create_game(p_quiz uuid, p_seconds int, p_first int, p_lives int) returns text
 language plpgsql security definer set search_path = public, pg_temp as $$
 declare
   q quizzes; v_code text; v_game uuid;
+  v_lives int := greatest(1, least(coalesce(p_lives, 3), 10));
   alphabet constant text := 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 begin
   perform _require_admin();
@@ -226,8 +257,8 @@ begin
     exit when not exists (select 1 from games where code = v_code);
   end loop;
 
-  insert into games(code, title, question, unit, turn_seconds, current_team)
-  values (v_code, q.title, q.question, q.unit, greatest(0, least(coalesce(p_seconds, 0), 3600)),
+  insert into games(code, title, question, unit, lives, lives1, lives2, turn_seconds, current_team)
+  values (v_code, q.title, q.question, q.unit, v_lives, v_lives, v_lives, greatest(0, least(coalesce(p_seconds, 0), 3600)),
           case when p_first in (1, 2) then p_first else 1 + floor(random() * 2)::int end)
   returning id into v_game;
   insert into game_items(game_id, name, value, image_url)
@@ -299,8 +330,8 @@ begin
   if found then perform _bump(g.id); end if;
 end $$;
 
--- What a browser may know. Values are included only for placed entries,
--- or for everything once the game is finished.
+-- What a browser may know. During the game only the opening entry (placed by
+-- no team) comes with its value. Everything is revealed once it is finished.
 create or replace function public.get_game(p_code text, p_token uuid default null) returns jsonb
 language plpgsql stable security definer set search_path = public, pg_temp as $$
 declare g games;
@@ -309,7 +340,7 @@ begin
   if not found then raise exception 'Game not found'; end if;
   return jsonb_build_object(
     'id', g.id, 'code', g.code, 'title', g.title, 'question', g.question, 'unit', g.unit,
-    'status', g.status, 'current_team', g.current_team, 'score1', g.score1, 'score2', g.score2,
+    'status', g.status, 'current_team', g.current_team, 'lives', g.lives, 'lives1', g.lives1, 'lives2', g.lives2,
     'turn_no', g.turn_no, 'turn_seconds', g.turn_seconds, 'last_event', g.last_event,
     'version', g.version,
     'seconds_left', extract(epoch from g.turn_ends_at - now()),
@@ -319,7 +350,7 @@ begin
                 from players where game_id = g.id), '[]'),
     'line', case when g.status = 'lobby' then '[]'::jsonb else coalesce((
       select jsonb_agg(jsonb_build_object('id', id, 'name', name, 'image_url', image_url,
-               'value', value, 'team', placed_by, 'placed', placed) order by value, id)
+               'value', case when placed_by is null or g.status = 'finished' then value end, 'team', placed_by, 'placed', placed) order by value, id)
       from game_items where game_id = g.id and (placed or g.status = 'finished')), '[]') end,
     'pool', case when g.status <> 'active' then '[]'::jsonb else coalesce((
       select jsonb_agg(jsonb_build_object('id', id, 'name', name, 'image_url', image_url) order by pool_pos)
@@ -358,19 +389,19 @@ begin
   ok := (l.id is null or it.value >= l.value) and (r.id is null or it.value <= r.value);
   ev := jsonb_build_object('type', case when ok then 'correct' else 'wrong' end,
     'team', g.current_team, 'player', pl.name, 'item_id', it.id, 'item', it.name,
-    'left', l.name, 'right', r.name);
+    'left', l.name, 'right', r.name, 'left_id', l.id);
 
-  if ok then
+  if not ok then
+    perform _lose_life(g.id, ev);
+  else
     update game_items set placed = true, placed_by = g.current_team where id = it.id;
-    update games set score1 = score1 + (g.current_team = 1)::int,
-                     score2 = score2 + (g.current_team = 2)::int where id = g.id;
     if not exists (select 1 from game_items where game_id = g.id and not placed) then
       update games set status = 'finished', turn_ends_at = null, last_event = ev where id = g.id;
       perform _bump(g.id);
-      return true;
+    else
+      perform _next_turn(g.id, ev);
     end if;
   end if;
-  perform _next_turn(g.id, ev);
   return ok;
 end $$;
 
@@ -381,19 +412,20 @@ declare g games;
 begin
   g := _lock_game(p_code);
   if g.status = 'active' and g.turn_no = p_turn and g.turn_ends_at <= now() - interval '1 second' then
-    perform _next_turn(g.id, jsonb_build_object('type', 'timeout', 'team', g.current_team));
+    perform _lose_life(g.id, jsonb_build_object('type', 'timeout', 'team', g.current_team));
   end if;
 end $$;
 
 -- ---------- Function permissions ----------
 revoke execute on function
   public._require_admin(), public._bump(uuid), public._lock_game(text), public._next_turn(uuid, jsonb),
+  public._lose_life(uuid, jsonb),
   public.list_quizzes(), public.get_quiz(uuid), public.save_quiz(jsonb), public.delete_quiz(uuid),
-  public.create_game(uuid, int, int), public.start_game(text), public.skip_turn(text), public.end_game(text)
+  public.create_game(uuid, int, int, int), public.start_game(text), public.skip_turn(text), public.end_game(text)
   from public, anon, authenticated;
 grant execute on function
   public.list_quizzes(), public.get_quiz(uuid), public.save_quiz(jsonb), public.delete_quiz(uuid),
-  public.create_game(uuid, int, int), public.start_game(text), public.skip_turn(text), public.end_game(text)
+  public.create_game(uuid, int, int, int), public.start_game(text), public.skip_turn(text), public.end_game(text)
   to authenticated;
 grant execute on function
   public.is_admin(), public.join_game(text, text, int), public.leave_game(text, uuid),

@@ -41,9 +41,14 @@ async function run(button, action) {
 
 function picture(item) {
   return item.image_url
-    ? `<img src="${esc(item.image_url)}" alt="" draggable="false">`
+    ? `<img src="${esc(item.image_url)}" alt="" draggable="false" referrerpolicy="no-referrer">`
     : `<span class="initials">${esc((item.name || "?").slice(0, 2))}</span>`;
 }
+
+// Linked images can disappear or refuse to load; show a marker instead.
+document.addEventListener("error", (e) => {
+  if (e.target.matches?.(".pic img")) e.target.outerHTML = `<span class="initials" title="Image could not be loaded">?</span>`;
+}, true);
 
 const logo = `<h1 class="logo">Higher or Lower</h1>`;
 
@@ -152,6 +157,7 @@ async function showAdmin(stale) {
       </li>`).join("")}</ul>
     <dialog id="play"><form>
       <h3>New game</h3>
+      <label>Lives per team<input name="lives" type="number" min="1" max="10" value="3" required></label>
       <label>Seconds per turn (0 = no timer)<input name="seconds" type="number" min="0" max="3600" value="30" required></label>
       <label>Who starts?<select name="first"><option value="0">Random</option><option value="1">Team 1</option><option value="2">Team 2</option></select></label>
       <div class="row"><button class="btn primary">Create game</button><button class="btn" type="button" id="cancel">Cancel</button></div>
@@ -166,7 +172,7 @@ async function showAdmin(stale) {
     const f = e.target;
     run($(".primary", f), async () => {
       const code = await rpc("create_game", {
-        p_quiz: quizId, p_seconds: Number(f.seconds.value), p_first: Number(f.first.value),
+        p_quiz: quizId, p_seconds: Number(f.seconds.value), p_first: Number(f.first.value), p_lives: Number(f.lives.value),
       });
       location.hash = `#/host/${code}`;
     });
@@ -225,7 +231,7 @@ async function showEditor(id, stale) {
     <div class="bar"><h3 id="count"></h3>
       <label class="btn">Add several images<input type="file" id="bulk" accept="image/*" multiple hidden></label>
       <button class="btn" id="add">Add entry</button></div>
-    <p class="hint">Adding several images creates one entry per image and uses the file name as its name. Click a picture to change it.</p>
+    <p class="hint">Adding several images creates one entry per image and uses the file name as its name. Click a picture to upload one, or paste an image URL.</p>
     <ul id="items"></ul></section>`;
 
   const list = $("#items");
@@ -238,14 +244,16 @@ async function showEditor(id, stale) {
       <label class="thumb" title="Choose image"><span class="pic"></span><input type="file" accept="image/*" aria-label="Choose image"></label>
       <input class="name" maxlength="40" placeholder="Name" aria-label="Name" value="${esc(item.name)}">
       <input class="value" type="number" step="any" placeholder="Value" aria-label="Value" value="${esc(item.value)}">
-      <button class="btn danger" aria-label="Remove entry">✕</button>`;
-    li.imageUrl = item.image_url || "";
-    const draw = () => ($(".pic", li).innerHTML = li.imageUrl ? picture({ image_url: li.imageUrl }) : `<span class="initials">+</span>`);
+      <button class="btn danger" aria-label="Remove entry">✕</button>
+      <input class="url" type="url" placeholder="Image URL (https://…)" aria-label="Image URL" value="${esc(item.image_url)}">`;
+    const url = $(".url", li);
+    const draw = () => ($(".pic", li).innerHTML = url.value.trim() ? picture({ image_url: url.value.trim() }) : `<span class="initials">+</span>`);
     li.setImage = async (file) => {
       li.classList.add("busy");
-      try { li.imageUrl = await uploadImage(file); dirty = true; draw(); } finally { li.classList.remove("busy"); }
+      try { url.value = await uploadImage(file); dirty = true; draw(); } finally { li.classList.remove("busy"); }
     };
     draw();
+    url.onchange = draw;
     $("[type=file]", li).onchange = (e) => {
       const file = e.target.files[0];
       e.target.value = "";
@@ -264,7 +272,7 @@ async function showEditor(id, stale) {
     const files = [...e.target.files];
     e.target.value = "";
     // Drop untouched empty rows so the new entries don't sit below blanks.
-    $$("li", list).filter((li) => !li.imageUrl && !$(".name", li).value && !$(".value", li).value).forEach((li) => li.remove());
+    $$("li", list).filter((li) => !$(".url", li).value && !$(".name", li).value && !$(".value", li).value).forEach((li) => li.remove());
     updateCount();
     for (const file of files) {
       const li = addRow({ name: file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").slice(0, 40) });
@@ -277,7 +285,7 @@ async function showEditor(id, stale) {
     const items = $$("li", list).map((li) => ({
       name: $(".name", li).value.trim(),
       value: $(".value", li).value === "" ? null : Number($(".value", li).value),
-      image_url: li.imageUrl,
+      image_url: $(".url", li).value.trim(),
     }));
     await rpc("save_quiz", { p_quiz: {
       id: isNew ? "" : id, title: $("#title").value, question: $("#question").value, unit: $("#unit").value, items,
@@ -302,6 +310,10 @@ function showGame(code, isHost) {
   let expiring = false;
   let closed = false;
   let channel = null;
+  let hit = null;        // { team, at }: a team just lost a life
+  let ghost = null;      // last wrong move, still shown on the line
+  let awayId = null;     // pool entry hidden while it is on its way back
+  let ghostTimers = [];
 
   app.innerHTML = `<section class="card narrow">${logo}<p>Loading game…</p></section>`;
 
@@ -321,8 +333,11 @@ function showGame(code, isHost) {
     // Responses can arrive out of order; never go back to an older state.
     if (closed || (game && next.version < game.version)) return;
     const changed = !game || next.version !== game.version || !!next.me !== !!game.me;
+    const event = game && next.version !== game.version
+      && (next.turn_no !== game.turn_no || next.status !== game.status) ? next.last_event : null;
     if (game && next.turn_no !== game.turn_no) selected = null;
     game = next;
+    if (event) showEvent(event);
     deadline = game.status === "active" && game.seconds_left != null
       ? Date.now() + game.seconds_left * 1000 : null;
     if (!channel) {
@@ -331,6 +346,43 @@ function showGame(code, isHost) {
         .subscribe();
     }
     if (changed) render();
+    if (event && ghost) $(".ghost")?.scrollIntoView({ inline: "center", block: "nearest" });
+  }
+
+  // A wrong entry first appears where the team put it, then slides back to the pool.
+  function showEvent(event) {
+    ghostTimers.forEach(clearTimeout);
+    ghost = awayId = hit = null;
+    if (event.type !== "wrong" && event.type !== "timeout") return;
+    hit = { team: event.team, at: Date.now() };
+    if (event.type === "wrong" && game.status === "active") {
+      ghost = event;
+      awayId = event.item_id;
+      ghostTimers = [setTimeout(returnGhost, 1800)];
+    }
+  }
+
+  function returnGhost() {
+    const from = $(".ghost .pic");
+    const target = () => $(`.pool [data-id="${awayId}"]`);
+    ghost = null;
+    const land = () => { target()?.classList.remove("away"); awayId = null; };
+    if (!from || !target() || matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      $(".ghost")?.remove();
+      return land();
+    }
+    const a = from.getBoundingClientRect();
+    const flyer = from.cloneNode(true);
+    $(".ghost").remove();
+    const b = $(".pic", target()).getBoundingClientRect();
+    flyer.classList.add("flyer");
+    Object.assign(flyer.style, { left: `${a.left}px`, top: `${a.top}px`, width: `${a.width}px`, height: `${a.height}px` });
+    document.body.append(flyer);
+    flyer.animate([{ transform: "none" },
+      { transform: `translate(${b.left - a.left}px, ${b.top - a.top}px) scale(${b.width / a.width})` }],
+      { duration: 700, easing: "ease-in-out", fill: "forwards" });
+    ghostTimers = [setTimeout(land, 700)];
+    setTimeout(() => flyer.remove(), 700);
   }
 
   async function place(itemId, afterId) {
@@ -409,16 +461,16 @@ function showGame(code, isHost) {
     if (!e) return "";
     const who = e.player ? `${e.player} (Team ${e.team})` : `Team ${e.team}`;
     if (e.type === "correct") return `${who} placed ${e.item} correctly`;
-    if (e.type === "timeout") return `Team ${e.team} ran out of time`;
+    if (e.type === "timeout") return `Team ${e.team} ran out of time and loses a life`;
     if (e.type === "skip") return `Team ${e.team}'s turn was skipped`;
     const where = e.left && e.right ? `between ${e.left} and ${e.right}` : e.left ? `right of ${e.left}` : `left of ${e.right}`;
-    return `${who} was wrong: ${e.item} does not go ${where}`;
+    return `Wrong! ${who} put ${e.item} ${where} and loses a life`;
   }
 
   function statusText() {
     if (game.status === "finished") {
-      if (game.score1 === game.score2) return "It's a draw!";
-      return `Team ${game.score1 > game.score2 ? 1 : 2} wins!`;
+      if (game.lives1 === game.lives2) return "It's a draw!";
+      return `Team ${game.lives1 > game.lives2 ? 1 : 2} wins!`;
     }
     if (!isHost && game.me.team === game.current_team) {
       return selected ? "Now choose a gap on the line" : "Your turn: pick one below";
@@ -429,10 +481,17 @@ function showGame(code, isHost) {
   function renderBoard(scroll) {
     const finished = game.status === "finished";
     const active = canMove();
-    const slot = (after) => finished ? "" :
+    const wrongItem = ghost && game.pool.find((i) => i.id === ghost.item_id);
+    const ghostAt = (after) => wrongItem && (ghost.left_id || "") === after ? `
+      <figure class="champ ghost" ${resume}><div class="pic">${picture(wrongItem)}</div><figcaption>${esc(wrongItem.name)}</figcaption><b>✕ Wrong</b></figure>` : "";
+    const slot = (after) => finished ? "" : ghostAt(after) +
       `<button class="slot" data-after="${after}" ${active && selected ? "" : "disabled"} aria-label="Place here">+</button>`;
-    const score = (t) => `<div class="score team${t} ${!finished && game.current_team === t ? "on" : ""}">
-      <span>Team ${t}</span><strong>${game["score" + t]}</strong><small>${game.players.filter((p) => p.team === t).map((p) => esc(p.name)).join(", ")}</small></div>`;
+    // Re-rendering restarts CSS animations, so resume them where they were.
+    const elapsed = hit ? Date.now() - hit.at : Infinity;
+    const resume = `style="animation-delay:-${elapsed}ms"`;
+    const isHit = (t) => hit?.team === t && elapsed < 1800;
+    const score = (t) => `<div class="score team${t} ${!finished && game.current_team === t ? "on" : ""} ${isHit(t) ? "hit" : ""}" ${isHit(t) ? resume : ""}>
+      <span>Team ${t}</span><strong class="lives" role="img" aria-label="${game["lives" + t]} of ${game.lives} lives left">${"❤️".repeat(game["lives" + t])}<i>${"🖤".repeat(game.lives - game["lives" + t])}</i></strong><small>${game.players.filter((p) => p.team === t).map((p) => esc(p.name)).join(", ")}</small></div>`;
 
     app.innerHTML = `<section class="board ${finished ? "done" : ""}">
       <header class="top"><span class="pill">${esc(game.title)}</span>${logo}<span class="pill">Code ${esc(code)}</span></header>
@@ -441,11 +500,11 @@ function showGame(code, isHost) {
       <p class="event ${esc(game.last_event?.type)}">${esc(eventText())}</p>
       <div class="line-wrap"><div class="ends"><span>← Lower</span><span>Higher →</span></div>
         <div class="line ${active && selected ? "choosing" : ""}"><div class="track">${slot("")}${game.line.map((i) => `
-          <figure class="champ ${i.team ? "by" + i.team : ""} ${i.id === game.last_event?.item_id ? "new" : ""} ${i.placed ? "" : "missed"}">
-            <div class="pic">${picture(i)}</div><figcaption>${esc(i.name)}</figcaption><b>${fmt(i.value)} ${esc(game.unit)}</b>
+          <figure class="champ ${i.team ? "by" + i.team : ""} ${i.id === game.last_event?.item_id ? (game.last_event.type === "wrong" ? "mistake" : "new") : ""} ${i.placed ? "" : "missed"}">
+            <div class="pic">${picture(i)}</div><figcaption>${esc(i.name)}</figcaption>${i.value == null ? "" : `<b>${fmt(i.value)} ${esc(game.unit)}</b>`}
           </figure>${slot(i.id)}`).join("")}</div></div></div>
       ${finished ? "" : `<div class="pool">${game.pool.map((i) => `
-        <button class="champ ${i.id === selected ? "selected" : ""}" data-id="${i.id}" ${active ? `draggable="true"` : "disabled"} aria-pressed="${i.id === selected}">
+        <button class="champ ${i.id === selected ? "selected" : ""} ${i.id === awayId ? "away" : ""}" data-id="${i.id}" ${active ? `draggable="true"` : "disabled"} aria-pressed="${i.id === selected}">
           <span class="pic">${picture(i)}</span><span>${esc(i.name)}</span></button>`).join("")}</div>`}
       <footer class="bar center">${isHost ? `
         ${finished ? "" : `<span class="hint">You can also make moves for the active team.</span>
@@ -506,6 +565,7 @@ function showGame(code, isHost) {
     closed = true;
     clearInterval(timer);
     clearInterval(poll);
+    ghostTimers.forEach(clearTimeout);
     document.removeEventListener("visibilitychange", onVisible);
     if (channel) db.removeChannel(channel);
   };
